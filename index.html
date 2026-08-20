@@ -194,13 +194,21 @@
 const API_URL = "https://script.google.com/macros/s/AKfycby8ZLWe91hhOTIvq8nrfgWbnsM_nRuehSAKInQeJvdob-gh90vJYCNJ-w_BYAyLDJ54IA/exec";
 // ▲▲▲ ここまで ▲▲▲
 
-const APP_VERSION = "2026-08-19b"; // 更新のたびに変更。表示は画面下部の小さな文字で確認できる。
+const APP_VERSION = "2026-08-19d"; // 更新のたびに変更。表示は画面下部の小さな文字で確認できる。
 
 const DEPTS = ["母豚","分娩","子豚","第2","第3","糞尿処理"];
 const TEMPLATES = ["疾病","設備","飼料・添加剤","指導・アドバイス","その他"];
 
 let posts = [];
 let myName = "";
+let deviceId = localStorage.getItem('farm-note-device-id');
+if(!deviceId){
+  deviceId = 'd' + Date.now() + Math.random().toString(36).slice(2);
+  localStorage.setItem('farm-note-device-id', deviceId);
+}
+
+function isMinePost(p){ return p.authorId ? p.authorId === deviceId : (!!myName && p.author === myName); }
+function isMineComment(c){ return c.authorId ? c.authorId === deviceId : (!!myName && c.author === myName); }
 let passphrase = localStorage.getItem('farm-note-passphrase') || "";
 let authed = false;
 let activeTab = "timeline";
@@ -218,6 +226,7 @@ let editingPost = {};
 let expandedText = {};
 let submittingPost = false;
 let seenPostIds = new Set(JSON.parse(localStorage.getItem('farm-note-seen') || '[]'));
+let seenCommentTs = new Set(JSON.parse(localStorage.getItem('farm-note-seen-comments') || '[]'));
 let saving = false;
 
 async function tryAuth(pw){
@@ -361,15 +370,25 @@ async function ensureName(){
 }
 
 function updateTitleBadge(){
-  const unseen = posts.filter(p => !seenPostIds.has(String(p.id)) && p.author !== myName).length;
+  let unseen = 0;
+  posts.forEach(p=>{
+    if(!seenPostIds.has(String(p.id)) && !isMinePost(p)) unseen++;
+    p.comments.forEach(c=>{
+      if(!seenCommentTs.has(String(c.ts)) && !isMineComment(c)) unseen++;
+    });
+  });
   document.title = unseen > 0 ? '（' + unseen + '）ひこちゃん牧場 現場ノート' : 'ひこちゃん牧場 現場ノート';
 }
 
 function markAllSeenSoon(){
   // 少し遅らせてから既読にする（NEW表示を一瞬見せてから消すため）
   setTimeout(()=>{
-    posts.forEach(p => seenPostIds.add(String(p.id)));
+    posts.forEach(p => {
+      seenPostIds.add(String(p.id));
+      p.comments.forEach(c => seenCommentTs.add(String(c.ts)));
+    });
     localStorage.setItem('farm-note-seen', JSON.stringify(Array.from(seenPostIds)));
+    localStorage.setItem('farm-note-seen-comments', JSON.stringify(Array.from(seenCommentTs)));
     updateTitleBadge();
   }, 1500);
 }
@@ -500,7 +519,7 @@ function renderComposer(){
     const text = draftQuick==='no' ? '特になし' : draftText.trim();
     const newPost = {
       id: Date.now()+Math.random(), dept: draftDept, text, isNone: draftQuick==='no',
-      author: name||'匿名', ts: Date.now(), comments: [], reactions: [],
+      author: name||'匿名', authorId: deviceId, ts: Date.now(), comments: [], reactions: [],
       decided:false, decision:'', decisionAuthor:'', decisionTs:0,
       result:'', resultTs:0, isPolicy:false, policyTheme:'',
       needsResponse: draftQuick==='yes' ? draftNeedsResponse : false
@@ -520,15 +539,17 @@ function renderComposer(){
 }
 
 function renderPost(p){
-  const isNew = !seenPostIds.has(String(p.id)) && p.author !== myName;
+  const isNewPost = !seenPostIds.has(String(p.id)) && !isMinePost(p);
+  const hasNewComment = p.comments.some(c => !seenCommentTs.has(String(c.ts)) && !isMineComment(c));
+  const isNew = isNewPost || hasNewComment;
   const card = el(`<div class="post ${isNew?'new-post':''}"></div>`);
   const head = el(`<div class="post-head">
     <span class="badge">${p.dept}</span>
-    <span class="meta">${p.needsResponse?'<span class="needs-badge">🔔 確認希望</span>':''}${isNew?'<span class="new-badge">NEW</span>':''}${p.author}・${fmtTime(p.ts)}</span>
+    <span class="meta">${p.needsResponse?'<span class="needs-badge">🔔 確認希望</span>':''}${isNewPost?'<span class="new-badge">NEW</span>':(hasNewComment?'<span class="new-badge">新着コメント</span>':'')}${p.author}・${fmtTime(p.ts)}</span>
   </div>`);
   card.appendChild(head);
 
-  const canEdit = !p.decided && myName && p.author === myName;
+  const canEdit = !p.decided && isMinePost(p);
 
   if(editingPost[p.id]){
     const editWrap = el(`<div style="margin:6px 0 10px;"></div>`);
@@ -611,9 +632,10 @@ function renderPost(p){
   if(p.comments.length>0){
     const cwrap = el(`<div class="comments"></div>`);
     p.comments.forEach((c,ci)=>{
+      const cIsNew = !seenCommentTs.has(String(c.ts)) && !isMineComment(c);
       const crow2 = el(`<div class="comment" style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px;"></div>`);
-      crow2.appendChild(el(`<span><b>${escapeHtml(c.author)}：</b>${escapeHtml(c.text)}</span>`));
-      if(myName && c.author === myName){
+      crow2.appendChild(el(`<span>${cIsNew?'<span class="new-badge">NEW</span>':''}<b>${escapeHtml(c.author)}：</b>${escapeHtml(c.text)}</span>`));
+      if(isMineComment(c)){
         const delC = el(`<button style="border:none; background:none; color:var(--ink-faint); font-size:12px; cursor:pointer; flex:0 0 auto;">削除</button>`);
         delC.onclick = async ()=>{
           const ok = await showConfirmModal('このコメントを削除します。よろしいですか？');
@@ -636,7 +658,7 @@ function renderPost(p){
   cbtn.onclick = async ()=>{
     if(!cinput.value.trim()) return;
     const name = await ensureName(); if(!name) return;
-    const comment = {author:name, text:cinput.value.trim(), ts:Date.now()};
+    const comment = {author:name, authorId:deviceId, text:cinput.value.trim(), ts:Date.now()};
     cbtn.disabled = true; cbtn.textContent = '送信中…';
     try{
       const result = await callApi('addComment', { id: p.id, comment: comment });
