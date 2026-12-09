@@ -194,9 +194,29 @@
 const API_URL = "https://script.google.com/macros/s/AKfycby8ZLWe91hhOTIvq8nrfgWbnsM_nRuehSAKInQeJvdob-gh90vJYCNJ-w_BYAyLDJ54IA/exec";
 // ▲▲▲ ここまで ▲▲▲
 
-const APP_VERSION = "2026-08-19d"; // 更新のたびに変更。表示は画面下部の小さな文字で確認できる。
+const APP_VERSION = "2026-12-09a"; // 更新のたびに変更。表示は画面下部の小さな文字で確認できる。
 
-const DEPTS = ["母豚","分娩","子豚","第2","第3","糞尿処理"];
+const DEPTS = ["母豚","分娩","子豚","肥育","糞尿処理"];
+const OLD_DEPT_MAP = {"第2":"肥育","第3":"肥育"}; // 旧部門名は「肥育」として表示する
+function normDept(d){ return OLD_DEPT_MAP[d] || d; }
+// 名前は空白（半角・全角）の違いだけをそろえる。苗字だけで同一人物とみなすことはしない（同じ苗字の方がいるため）
+function normName(s){ return String(s==null?'':s).replace(/[\s\u3000]+/g,''); }
+function uniqNames(arr){
+  const seen = new Set(); const out = [];
+  (arr||[]).forEach(n=>{ const k = normName(n); if(k && !seen.has(k)){ seen.add(k); out.push(k); } });
+  return out;
+}
+function shortText(s,n){ s = String(s||'').replace(/\s+/g,' ').trim(); return s.length>n ? s.slice(0,n)+'…' : s; }
+function stripTags(s){ return String(s||'').replace(/^(\s*\[[^\]]+\]\s*)+/,'').trim(); }
+function setPosts(arr){
+  posts = arr.map(p=>{
+    p.dept = normDept(p.dept);
+    p.parentId = p.parentId || '';
+    p.comments = p.comments || [];
+    p.reactions = uniqNames(p.reactions);
+    return p;
+  });
+}
 const TEMPLATES = ["疾病","設備","飼料・添加剤","指導・アドバイス","その他"];
 
 let posts = [];
@@ -214,7 +234,13 @@ let authed = false;
 let activeTab = "timeline";
 let activeDept = "全体";
 let searchText = "";
-let draftDept = DEPTS[0];
+let draftDept = (function(){
+  try{ const d = normDept(localStorage.getItem('farm-note-dept') || ''); return DEPTS.includes(d) ? d : DEPTS[0]; }
+  catch(e){ return DEPTS[0]; }
+})();
+function saveDraftDept(d){ draftDept = d; try{ localStorage.setItem('farm-note-dept', d); }catch(e){} }
+let draftParentId = '';
+let expandedFollow = {};
 let draftQuick = null; // 'yes' | 'no' | null
 let draftText = "";
 let draftNeedsResponse = false;
@@ -234,7 +260,8 @@ async function tryAuth(pw){
     const res = await fetch(API_URL + '?pw=' + encodeURIComponent(pw));
     const json = await res.json();
     if(json && json.status === 'unauthorized') return false;
-    posts = json;
+    if(!Array.isArray(json)) return null;
+    setPosts(json);
     return true;
   }catch(e){ console.error('通信エラー', e); return null; }
 }
@@ -244,7 +271,7 @@ async function init(){
     const ok = await tryAuth(passphrase);
     if(ok === true){
       authed = true;
-      myName = localStorage.getItem('farm-note-my-name') || "";
+      myName = normName(localStorage.getItem('farm-note-my-name') || "");
       render();
       return;
     }
@@ -280,7 +307,7 @@ function renderAuthScreen(errorMsg){
       passphrase = val;
       localStorage.setItem('farm-note-passphrase', passphrase);
       authed = true;
-      myName = localStorage.getItem('farm-note-my-name') || "";
+      myName = normName(localStorage.getItem('farm-note-my-name') || "");
       render();
     } else if(ok === false){
       renderAuthScreen('合言葉が違います。もう一度お試しください。');
@@ -321,8 +348,8 @@ function showNameModal(){
     const overlay = el(`<div style="position:fixed; inset:0; background:rgba(44,43,37,0.45); z-index:100; display:flex; align-items:center; justify-content:center; padding:20px;"></div>`);
     const box = el(`<div style="background:var(--paper); border-radius:14px; padding:22px 20px; max-width:320px; width:100%; text-align:center;"></div>`);
     box.appendChild(el(`<div style="font-size:15px; font-weight:700; margin-bottom:8px;">お名前を入力してください</div>`));
-    box.appendChild(el(`<div style="font-size:12px; color:var(--ink-soft); margin-bottom:14px; line-height:1.6;">投稿やコメント、リアクションに表示されます</div>`));
-    const input = el(`<input type="text" placeholder="お名前" style="width:100%; padding:11px; font-size:16px; border:1px solid var(--line); border-radius:8px; box-sizing:border-box; margin-bottom:12px; text-align:center;">`);
+    box.appendChild(el(`<div style="font-size:12px; color:var(--ink-soft); margin-bottom:14px; line-height:1.6;">投稿やコメント、リアクションに表示されます。同じ苗字の方がいるため、苗字と名前の両方（例：吉田千鳥）を入力してください</div>`));
+    const input = el(`<input type="text" placeholder="フルネーム（例：吉田千鳥）" style="width:100%; padding:11px; font-size:16px; border:1px solid var(--line); border-radius:8px; box-sizing:border-box; margin-bottom:12px; text-align:center;">`);
     box.appendChild(input);
     const btnRow = el(`<div style="display:flex; gap:8px;"></div>`);
     const cancelBtn = el(`<button style="flex:1; padding:10px; border-radius:8px; border:1px solid var(--line); background:var(--bg); color:var(--ink-soft); font-size:13px;">やめる</button>`);
@@ -335,8 +362,8 @@ function showNameModal(){
 
     const cleanup = (val)=>{ document.body.removeChild(overlay); resolve(val); };
     cancelBtn.onclick = ()=> cleanup(null);
-    okBtn.onclick = ()=>{ cleanup(input.value.trim() || null); };
-    input.onkeydown = (e)=>{ if(e.key === 'Enter') cleanup(input.value.trim() || null); };
+    okBtn.onclick = ()=>{ cleanup(normName(input.value) || null); };
+    input.onkeydown = (e)=>{ if(e.key === 'Enter') cleanup(normName(input.value) || null); };
   });
 }
 
@@ -356,6 +383,45 @@ function showConfirmModal(message){
     const cleanup = (val)=>{ document.body.removeChild(overlay); resolve(val); };
     cancelBtn.onclick = ()=> cleanup(false);
     okBtn.onclick = ()=> cleanup(true);
+  });
+}
+
+function showPolicyModal({decisionText, editable}){
+  return new Promise((resolve)=>{
+    const themes = Array.from(new Set(posts.filter(p=>p.isPolicy && p.decided).map(p=>p.policyTheme || p.dept)));
+    const overlay = el(`<div style="position:fixed; inset:0; background:rgba(44,43,37,0.45); z-index:100; display:flex; align-items:center; justify-content:center; padding:20px;"></div>`);
+    const box = el(`<div style="background:var(--paper); border-radius:14px; padding:22px 20px; max-width:340px; width:100%; max-height:90vh; overflow:auto;"></div>`);
+    box.appendChild(el(`<div style="font-size:15px; font-weight:700; margin-bottom:6px; text-align:center;">方針集に残す</div>`));
+    box.appendChild(el(`<div style="font-size:12px; color:var(--ink-soft); margin-bottom:12px; line-height:1.6;">テーマ名を入れるだけで登録できます。同じテーマ名にすると、あとから経緯として積み重なります。</div>`));
+    let ta = null;
+    if(editable){
+      box.appendChild(el(`<div style="font-size:11.5px; color:var(--ink-soft); margin-bottom:4px;">方針の内容（投稿の本文をそのまま使います。必要なら直せます）</div>`));
+      ta = el(`<textarea style="min-height:90px; margin-bottom:10px;"></textarea>`);
+      ta.value = decisionText;
+      box.appendChild(ta);
+    } else {
+      box.appendChild(el(`<div style="font-size:13px; background:var(--bg); border-radius:8px; padding:8px 10px; margin-bottom:10px; white-space:pre-wrap;">${escapeHtml(decisionText)}</div>`));
+    }
+    box.appendChild(el(`<div style="font-size:11.5px; color:var(--ink-soft); margin-bottom:4px;">テーマ名</div>`));
+    const listId = 'themeList' + Date.now();
+    const input = el(`<input list="${listId}" placeholder="例：エクセネル投与間隔" style="width:100%; padding:11px; font-size:16px; border:1px solid var(--line); border-radius:8px; box-sizing:border-box; margin-bottom:12px;">`);
+    const dl = document.createElement('datalist'); dl.id = listId;
+    themes.forEach(t=>{ const o = document.createElement('option'); o.value = t; dl.appendChild(o); });
+    box.appendChild(input); box.appendChild(dl);
+    const btnRow = el(`<div style="display:flex; gap:8px;"></div>`);
+    const cancelBtn = el(`<button style="flex:1; padding:10px; border-radius:8px; border:1px solid var(--line); background:var(--bg); color:var(--ink-soft); font-size:13px;">やめる</button>`);
+    const okBtn = el(`<button class="primary" style="flex:1; padding:10px;" disabled>方針集に残す</button>`);
+    btnRow.appendChild(cancelBtn); btnRow.appendChild(okBtn);
+    box.appendChild(btnRow);
+    overlay.appendChild(box);
+    document.body.appendChild(overlay);
+    setTimeout(()=> input.focus(), 60);
+
+    const check = ()=>{ okBtn.disabled = !input.value.trim() || (ta && !ta.value.trim()); };
+    input.oninput = check; if(ta) ta.oninput = check;
+    const cleanup = (val)=>{ document.body.removeChild(overlay); resolve(val); };
+    cancelBtn.onclick = ()=> cleanup(null);
+    okBtn.onclick = ()=>{ if(okBtn.disabled) return; cleanup({ theme: input.value.trim(), decision: ta ? ta.value.trim() : decisionText }); };
   });
 }
 
@@ -425,12 +491,12 @@ function renderTimeline(){
   const chips = el(`<div class="chips"></div>`);
   ["全体", ...DEPTS].forEach(d=>{
     const c = el(`<div class="chip ${d===activeDept?'active':''}">${d}</div>`);
-    c.onclick = ()=>{ activeDept = d; if(d!=="全体") draftDept = d; render(); };
+    c.onclick = ()=>{ activeDept = d; if(d!=="全体") saveDraftDept(d); render(); };
     chips.appendChild(c);
   });
   wrap.appendChild(chips);
 
-  const search = el(`<input class="search" placeholder="キーワードで検索（部門・内容など）" value="${searchText}">`);
+  const search = el(`<input class="search" placeholder="キーワードで検索（内容・コメント・決定など）" value="${searchText}">`);
   search.oninput = (e)=>{ searchText = e.target.value; updatePostList(); };
   wrap.appendChild(search);
 
@@ -454,7 +520,8 @@ function updatePostList(){
   const filtered = posts.filter(p=>{
     const deptOk = activeDept==="全体" || p.dept===activeDept;
     const s = searchText.trim();
-    const searchOk = !s || (p.text+p.dept+p.author).includes(s);
+    const hay = [p.text,p.dept,p.author,p.decision,p.result,p.policyTheme].concat((p.comments||[]).map(c=>c.author+' '+c.text)).join('\n');
+    const searchOk = !s || hay.includes(s);
     const needsOk = !filterNeedsResponseOnly || p.needsResponse;
     return deptOk && searchOk && needsOk;
   }).slice().reverse();
@@ -469,8 +536,20 @@ function updatePostList(){
 }
 
 function renderComposer(){
-  const box = el(`<div class="composer"></div>`);
-  box.appendChild(el(`<div class="prompt">今日、${draftDept}で気になったことはありましたか？</div>`));
+  let postBtn = null; // 文字入力のたびに「投稿」ボタンの有効・無効を切り替えるために保持
+  const box = el(`<div class="composer" id="composerBox" style="scroll-margin-top:130px;"></div>`);
+  if(draftParentId){
+    const parent = posts.find(x=>String(x.id)===String(draftParentId));
+    const label = parent ? '「'+shortText(parent.text,30)+'」' : '元の投稿';
+    const bar = el(`<div style="display:flex; justify-content:space-between; align-items:center; gap:8px; background:var(--accent-bg); color:var(--accent-ink); border-radius:8px; padding:6px 10px; font-size:12px; margin-bottom:10px;"><span>↩ ${escapeHtml(label)}の続報として書きます</span></div>`);
+    const cancelFu = el(`<button style="border:none; background:none; color:var(--accent-ink); font-size:12px; font-weight:700; cursor:pointer; flex:0 0 auto;">取りやめ</button>`);
+    cancelFu.onclick = ()=>{ draftParentId = ''; render(); };
+    bar.appendChild(cancelFu);
+    box.appendChild(bar);
+    box.appendChild(el(`<div class="prompt">その後どうなりましたか？（${draftDept}）</div>`));
+  } else {
+    box.appendChild(el(`<div class="prompt">今日、${draftDept}で気になったことはありましたか？</div>`));
+  }
 
   const qrow = el(`<div class="quickrow"></div>`);
   const yes = el(`<div class="qbtn ${draftQuick==='yes'?'selected':''}">はい、書きます</div>`);
@@ -478,7 +557,7 @@ function renderComposer(){
   yes.onclick = ()=>{ draftQuick='yes'; render(); };
   no.onclick = ()=>{ draftQuick='no'; render(); };
   qrow.appendChild(yes); qrow.appendChild(no);
-  box.appendChild(qrow);
+  if(!draftParentId) box.appendChild(qrow);
 
   if(draftQuick==='yes'){
     const trow = el(`<div class="tmplrow"></div>`);
@@ -490,7 +569,7 @@ function renderComposer(){
     box.appendChild(trow);
 
     const ta = el(`<textarea id="draftTa" placeholder="気づいたことを気軽にどうぞ">${draftText}</textarea>`);
-    ta.oninput = (e)=>{ draftText = e.target.value; };
+    ta.oninput = (e)=>{ draftText = e.target.value; if(postBtn) postBtn.disabled = submittingPost || draftText.trim().length===0; };
     box.appendChild(ta);
 
     const needsRow = el(`<label class="check" style="margin-top:8px;"><input type="checkbox" ${draftNeedsResponse?'checked':''}> 場長・主任に見てほしい（急ぎでなければチェック不要）</label>`);
@@ -506,20 +585,21 @@ function renderComposer(){
     if(d===draftDept) o.selected = true;
     sel.appendChild(o);
   });
-  sel.onchange = (e)=>{ draftDept = e.target.value; };
+  sel.onchange = (e)=>{ saveDraftDept(e.target.value); };
   foot.appendChild(sel);
 
   const canSubmit = draftQuick==='no' || (draftQuick==='yes' && draftText.trim().length>0);
   const btn = el(`<button class="primary" ${(canSubmit && !submittingPost)?'':'disabled'}>${submittingPost ? '投稿中…' : '投稿'}</button>`);
+  postBtn = btn;
   btn.onclick = async ()=>{
-    if(!canSubmit || submittingPost) return;
+    if(btn.disabled || submittingPost) return;
     submittingPost = true;
     render(); // ボタンをすぐ無効化し、連打による二重投稿を防ぐ
     const name = await ensureName();
     const text = draftQuick==='no' ? '特になし' : draftText.trim();
     const newPost = {
       id: Date.now()+Math.random(), dept: draftDept, text, isNone: draftQuick==='no',
-      author: name||'匿名', authorId: deviceId, ts: Date.now(), comments: [], reactions: [],
+      author: name||'匿名', authorId: deviceId, ts: Date.now(), comments: [], reactions: [], parentId: draftParentId || '',
       decided:false, decision:'', decisionAuthor:'', decisionTs:0,
       result:'', resultTs:0, isPolicy:false, policyTheme:'',
       needsResponse: draftQuick==='yes' ? draftNeedsResponse : false
@@ -527,7 +607,7 @@ function renderComposer(){
     try{
       await callApi('addPost', { post: newPost });
       posts.push(newPost);
-      draftQuick=null; draftText=''; draftNeedsResponse=false;
+      draftQuick=null; draftText=''; draftNeedsResponse=false; draftParentId='';
     }catch(e){ /* エラー内容は callApi 内でアラート済み。下書きは残す */ }
     submittingPost = false;
     render();
@@ -548,6 +628,11 @@ function renderPost(p){
     <span class="meta">${p.needsResponse?'<span class="needs-badge">🔔 確認希望</span>':''}${isNewPost?'<span class="new-badge">NEW</span>':(hasNewComment?'<span class="new-badge">新着コメント</span>':'')}${p.author}・${fmtTime(p.ts)}</span>
   </div>`);
   card.appendChild(head);
+
+  if(p.parentId){
+    const parentPost = posts.find(x=>String(x.id)===String(p.parentId));
+    card.appendChild(el(`<div class="meta" style="margin-bottom:4px;">↩ 続報：${parentPost ? '「'+escapeHtml(shortText(parentPost.text,30))+'」' : '（元の投稿は削除されました）'}</div>`));
+  }
 
   const canEdit = !p.decided && isMinePost(p);
 
@@ -585,22 +670,71 @@ function renderPost(p){
     }
   }
 
-  if(canEdit && !editingPost[p.id]){
-    const editRow2 = el(`<div style="display:flex; gap:10px; margin:-4px 0 8px;"></div>`);
-    const editLink = el(`<button class="toggle-decide" style="padding:0;">編集</button>`);
-    const delLink = el(`<button class="toggle-decide" style="padding:0; color:var(--warn-ink);">削除</button>`);
-    editLink.onclick = ()=>{ editingPost[p.id] = true; render(); };
-    delLink.onclick = async ()=>{
-      const ok = await showConfirmModal('この投稿を削除します。よろしいですか？');
-      if(!ok) return;
-      try{
-        await callApi('deletePost', { id: p.id });
-        posts = posts.filter(x=>x.id!==p.id);
-      }catch(e){}
+  if(!editingPost[p.id]){
+    const actRow = el(`<div style="display:flex; gap:14px; flex-wrap:wrap; margin:-4px 0 8px;"></div>`);
+    const mk = (label, color)=> el(`<button class="toggle-decide" style="padding:0;${color?' color:'+color+';':''}">${label}</button>`);
+
+    const fuBtn = mk('↩ 続報を書く');
+    fuBtn.onclick = ()=>{
+      draftParentId = p.parentId || p.id;
+      draftDept = normDept(p.dept); // この続報だけの投稿先（端末に記憶する部門は変えない）
+      draftQuick = 'yes';
       render();
+      const box = document.getElementById('composerBox');
+      if(box) box.scrollIntoView({behavior:'smooth', block:'start'});
+      const ta = document.getElementById('draftTa'); if(ta) ta.focus();
     };
-    editRow2.appendChild(editLink); editRow2.appendChild(delLink);
-    card.appendChild(editRow2);
+    actRow.appendChild(fuBtn);
+
+    if(!p.isPolicy){
+      const polBtn = mk(p.decided ? '方針集にも載せる' : '方針集に残す');
+      polBtn.onclick = async ()=>{
+        let name = '';
+        if(!p.decided){ name = await ensureName(); if(!name) return; }
+        const r = await showPolicyModal({ decisionText: p.decided ? p.decision : stripTags(p.text), editable: !p.decided });
+        if(!r) return;
+        const patch = p.decided
+          ? { isPolicy: true, policyTheme: r.theme }
+          : { decided: true, decision: r.decision, decisionAuthor: name, decisionTs: Date.now(), isPolicy: true, policyTheme: r.theme };
+        try{
+          await callApi('patchPost', { id: p.id, patch: patch });
+          Object.assign(p, patch);
+        }catch(e){}
+        render();
+      };
+      actRow.appendChild(polBtn);
+    }
+
+    if(canEdit){
+      const editLink = mk('編集');
+      const delLink = mk('削除','var(--warn-ink)');
+      editLink.onclick = ()=>{ editingPost[p.id] = true; render(); };
+      delLink.onclick = async ()=>{
+        const ok = await showConfirmModal('この投稿を削除します。よろしいですか？');
+        if(!ok) return;
+        try{
+          await callApi('deletePost', { id: p.id });
+          posts = posts.filter(x=>x.id!==p.id);
+        }catch(e){}
+        render();
+      };
+      actRow.appendChild(editLink); actRow.appendChild(delLink);
+    }
+    card.appendChild(actRow);
+  }
+
+  // 続報（この投稿にひもづく投稿）
+  const children = posts.filter(x=>String(x.parentId)===String(p.id)).sort((a,b)=>a.ts-b.ts);
+  if(children.length>0){
+    const open = !!expandedFollow[p.id];
+    const fb = el(`<button class="toggle-decide" style="padding:0; margin-bottom:6px;">続報 ${children.length}件 ${open?'▲':'▼'}</button>`);
+    fb.onclick = ()=>{ expandedFollow[p.id] = !open; render(); };
+    card.appendChild(fb);
+    if(open){
+      children.forEach(ch=>{
+        card.appendChild(el(`<div style="border-left:3px solid var(--accent-bg); padding:2px 0 2px 10px; margin:4px 0 8px; font-size:13px;"><div class="meta">${escapeHtml(ch.author)}・${fmtTime(ch.ts)}</div>${escapeHtml(ch.text)}</div>`));
+      });
+    }
   }
 
   // reactions
@@ -827,7 +961,7 @@ setInterval(async ()=>{
       return;
     }
     if(!Array.isArray(json)) return;
-    posts = json;
+    setPosts(json);
     updateTitleBadge();
     const active = document.activeElement;
     const appEl = document.getElementById('app');
