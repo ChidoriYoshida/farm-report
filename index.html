@@ -194,7 +194,7 @@
 const API_URL = "https://script.google.com/macros/s/AKfycby8ZLWe91hhOTIvq8nrfgWbnsM_nRuehSAKInQeJvdob-gh90vJYCNJ-w_BYAyLDJ54IA/exec";
 // ▲▲▲ ここまで ▲▲▲
 
-const APP_VERSION = "2026-12-09a"; // 更新のたびに変更。表示は画面下部の小さな文字で確認できる。
+const APP_VERSION = "2026-12-25b"; // 更新のたびに変更。表示は画面下部の小さな文字で確認できる。
 
 const DEPTS = ["母豚","分娩","子豚","肥育","糞尿処理"];
 const OLD_DEPT_MAP = {"第2":"肥育","第3":"肥育"}; // 旧部門名は「肥育」として表示する
@@ -205,6 +205,15 @@ function uniqNames(arr){
   const seen = new Set(); const out = [];
   (arr||[]).forEach(n=>{ const k = normName(n); if(k && !seen.has(k)){ seen.add(k); out.push(k); } });
   return out;
+}
+// その投稿の「最新の動き」（コメント・続報・決定・結果のうち一番新しいもの）。「確認しました」は日時が残らないため対象外
+function lastActivity(p){
+  let best = { ts: p.ts, kind: '' };
+  (p.comments||[]).forEach(c=>{ if(c.ts > best.ts) best = { ts: c.ts, kind: 'コメント' }; });
+  if(p.decisionTs > best.ts) best = { ts: p.decisionTs, kind: '決定' };
+  if(p.resultTs > best.ts) best = { ts: p.resultTs, kind: '結果' };
+  posts.forEach(x=>{ if(String(x.parentId)===String(p.id) && x.ts > best.ts) best = { ts: x.ts, kind: '続報' }; });
+  return best;
 }
 function shortText(s,n){ s = String(s||'').replace(/\s+/g,' ').trim(); return s.length>n ? s.slice(0,n)+'…' : s; }
 function stripTags(s){ return String(s||'').replace(/^(\s*\[[^\]]+\]\s*)+/,'').trim(); }
@@ -240,11 +249,34 @@ let draftDept = (function(){
 })();
 function saveDraftDept(d){ draftDept = d; try{ localStorage.setItem('farm-note-dept', d); }catch(e){} }
 let draftParentId = '';
+let draftRestored = false;
+// 入力途中の文章をこの端末に自動保存する（アプリの切り替えや再読み込みで消えないように）
+const DRAFT_KEY = 'farm-note-draft';
+function saveDraft(){
+  try{
+    if(draftText.trim().length === 0){ localStorage.removeItem(DRAFT_KEY); return; }
+    localStorage.setItem(DRAFT_KEY, JSON.stringify({
+      text: draftText, needs: draftNeedsResponse, parentId: draftParentId || '',
+      dept: draftParentId ? draftDept : '', ts: Date.now()
+    }));
+  }catch(e){}
+}
+function restoreDraft(){
+  try{
+    const d = JSON.parse(localStorage.getItem(DRAFT_KEY) || 'null');
+    if(!d || !d.text || !d.text.trim()) return;
+    if(Date.now() - (d.ts||0) > 7*24*3600*1000){ localStorage.removeItem(DRAFT_KEY); return; } // 1週間たった下書きは破棄
+    draftText = d.text; draftNeedsResponse = !!d.needs; draftQuick = 'yes'; draftRestored = true;
+    if(d.parentId){ draftParentId = d.parentId; if(DEPTS.includes(d.dept)) draftDept = d.dept; }
+  }catch(e){}
+}
 let expandedFollow = {};
 let draftQuick = null; // 'yes' | 'no' | null
 let draftText = "";
 let draftNeedsResponse = false;
 let filterNeedsResponseOnly = false;
+// 並び順：'activity'＝動き（コメント・続報・決定・結果）のあった順 / 'post'＝投稿された順
+let sortMode = (function(){ try{ return localStorage.getItem('farm-note-sort')==='post' ? 'post' : 'activity'; }catch(e){ return 'activity'; } })();
 let expandedComments = {};
 let decideFormOpen = {};
 let expandedHistory = {};
@@ -504,6 +536,14 @@ function renderTimeline(){
   filterRow.querySelector('input').onchange = (e)=>{ filterNeedsResponseOnly = e.target.checked; updatePostList(); };
   wrap.appendChild(filterRow);
 
+  const sortRow = el(`<div style="display:flex; align-items:center; gap:6px; margin:8px 0 0; font-size:12px; color:var(--ink-soft);"><span>並び順：</span></div>`);
+  [['activity','動きのあった順'],['post','投稿順']].forEach(([k,label])=>{
+    const c = el(`<div class="chip ${sortMode===k?'active':''}">${label}</div>`);
+    c.onclick = ()=>{ sortMode = k; try{ localStorage.setItem('farm-note-sort', k); }catch(e){} render(); };
+    sortRow.appendChild(c);
+  });
+  wrap.appendChild(sortRow);
+
   wrap.appendChild(renderComposer());
 
   const listContainer = el(`<div id="postList"></div>`);
@@ -524,7 +564,14 @@ function updatePostList(){
     const searchOk = !s || hay.includes(s);
     const needsOk = !filterNeedsResponseOnly || p.needsResponse;
     return deptOk && searchOk && needsOk;
-  }).slice().reverse();
+  });
+  if(sortMode==='activity'){
+    const act = new Map();
+    posts.forEach(p=> act.set(p.id, lastActivity(p).ts));
+    filtered.sort((a,b)=> (act.get(b.id)-act.get(a.id)) || (b.ts-a.ts));
+  } else {
+    filtered.sort((a,b)=> b.ts-a.ts);
+  }
 
   if(filtered.length===0){
     container.appendChild(el(`<div class="empty">まだ投稿がありません。気づいたことを気軽に書いてみてください。</div>`));
@@ -543,7 +590,7 @@ function renderComposer(){
     const label = parent ? '「'+shortText(parent.text,30)+'」' : '元の投稿';
     const bar = el(`<div style="display:flex; justify-content:space-between; align-items:center; gap:8px; background:var(--accent-bg); color:var(--accent-ink); border-radius:8px; padding:6px 10px; font-size:12px; margin-bottom:10px;"><span>↩ ${escapeHtml(label)}の続報として書きます</span></div>`);
     const cancelFu = el(`<button style="border:none; background:none; color:var(--accent-ink); font-size:12px; font-weight:700; cursor:pointer; flex:0 0 auto;">取りやめ</button>`);
-    cancelFu.onclick = ()=>{ draftParentId = ''; render(); };
+    cancelFu.onclick = ()=>{ draftParentId = ''; saveDraft(); render(); };
     bar.appendChild(cancelFu);
     box.appendChild(bar);
     box.appendChild(el(`<div class="prompt">その後どうなりましたか？（${draftDept}）</div>`));
@@ -563,17 +610,18 @@ function renderComposer(){
     const trow = el(`<div class="tmplrow"></div>`);
     TEMPLATES.forEach(t=>{
       const tb = el(`<div class="tmpl">＋${t}</div>`);
-      tb.onclick = ()=>{ draftText = (draftText? draftText+' ' : '') + '['+t+'] '; render(); document.getElementById('draftTa').focus(); };
+      tb.onclick = ()=>{ draftText = (draftText? draftText+' ' : '') + '['+t+'] '; saveDraft(); render(); document.getElementById('draftTa').focus(); };
       trow.appendChild(tb);
     });
     box.appendChild(trow);
 
     const ta = el(`<textarea id="draftTa" placeholder="気づいたことを気軽にどうぞ">${draftText}</textarea>`);
-    ta.oninput = (e)=>{ draftText = e.target.value; if(postBtn) postBtn.disabled = submittingPost || draftText.trim().length===0; };
+    ta.oninput = (e)=>{ draftText = e.target.value; draftRestored = false; saveDraft(); if(postBtn) postBtn.disabled = submittingPost || draftText.trim().length===0; };
     box.appendChild(ta);
+    box.appendChild(el(`<div style="font-size:11.5px; color:var(--ink-faint); margin-top:6px; line-height:1.6;">${draftRestored ? '<span style="color:var(--accent-ink); font-weight:600;">✍ 前回の下書きを復元しました。</span><br>' : ''}🎤 キーボードのマイクボタンを押すと、話して入力できます。<br>✍ 入力中の内容は、この端末に自動で保存されます。</div>`));
 
     const needsRow = el(`<label class="check" style="margin-top:8px;"><input type="checkbox" ${draftNeedsResponse?'checked':''}> 場長・主任に見てほしい（急ぎでなければチェック不要）</label>`);
-    needsRow.querySelector('input').onchange = (e)=>{ draftNeedsResponse = e.target.checked; };
+    needsRow.querySelector('input').onchange = (e)=>{ draftNeedsResponse = e.target.checked; saveDraft(); };
     box.appendChild(needsRow);
   }
 
@@ -607,7 +655,7 @@ function renderComposer(){
     try{
       await callApi('addPost', { post: newPost });
       posts.push(newPost);
-      draftQuick=null; draftText=''; draftNeedsResponse=false; draftParentId='';
+      draftQuick=null; draftText=''; draftNeedsResponse=false; draftParentId=''; draftRestored=false; saveDraft();
     }catch(e){ /* エラー内容は callApi 内でアラート済み。下書きは残す */ }
     submittingPost = false;
     render();
@@ -628,6 +676,11 @@ function renderPost(p){
     <span class="meta">${p.needsResponse?'<span class="needs-badge">🔔 確認希望</span>':''}${isNewPost?'<span class="new-badge">NEW</span>':(hasNewComment?'<span class="new-badge">新着コメント</span>':'')}${p.author}・${fmtTime(p.ts)}</span>
   </div>`);
   card.appendChild(head);
+
+  const act = lastActivity(p);
+  if(act.kind){
+    card.appendChild(el(`<div class="meta" style="margin-bottom:4px; color:var(--accent-ink); font-weight:600;">🔄 最新の動き：${act.kind}（${fmtTime(act.ts)}）</div>`));
+  }
 
   if(p.parentId){
     const parentPost = posts.find(x=>String(x.id)===String(p.parentId));
@@ -945,6 +998,7 @@ document.getElementById('meBtn').onclick = async ()=>{
   }
 };
 
+restoreDraft(); // すべての変数が用意されてから下書きを復元する
 init();
 
 // 他の担当者による更新を定期的に取り込む（入力中の画面は邪魔しないようにする）
